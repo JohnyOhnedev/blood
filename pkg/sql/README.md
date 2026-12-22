@@ -9,7 +9,7 @@ pub struct Item {
     pub name: str,
 }
 
-provide { sql.sqlite.Memory } {
+provide { std.sys.Clock.Live, sql.sqlite.Memory } {
     sql.exec_script("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
     let name = "alpha"
     let created = sql"INSERT INTO items(name) VALUES($name) RETURNING id, name".returning_one<Item>()?

@@ -95,7 +95,8 @@ priv fn mem_pool_open_options(options: MemoryOptions) -> Pool needs { std.sys.Cl
 /// to the writer outside Linux/macOS, when WAL is unavailable, or when the file is not yet
 /// materialized). Provides both `sql.Db` and `Sqlite`, and closes the pool cleanly on `provide`
 /// exit (rolling back any uncommitted transaction best-effort). Requires `std.sys.Clock` and
-/// stamps each connection's UTC wall clock from `std.sys.Clock.wall()` before each statement.
+/// stamps each connection's UTC wall clock from `std.sys.Clock.wall()` before each `run` statement,
+/// `run_batch` operation, writer pragma query, and `commit`, and once on entry to `exec_script`.
 ///
 /// Nested transactions inside an open `sql.tx` must use `provide { sql.InTx(tx.id()) }`
 /// (savepoints), not a second `Db.begin` (which waits on the single writer and fails `Busy`).
@@ -120,7 +121,8 @@ pub layer Open(path: str, options: OpenOptions): sql.Db, Sqlite needs { std.sys.
 
 /// Fresh isolated in-memory SQLite database with `foreign_keys = ON`, `busy_ms = 5000`, and default
 /// prepared-statement caching. Requires no `std.sys.Fs` capability; requires `std.sys.Clock` to
-/// stamp each statement's UTC wall clock from `std.sys.Clock.wall()`. Closes on `provide` exit.
+/// stamp the UTC wall clock from `std.sys.Clock.wall()` before each `run` statement, `run_batch`
+/// operation, writer pragma query, and `commit`, and once on entry to `exec_script`. Closes on `provide` exit.
 pub layer Memory: sql.Db, Sqlite needs { std.sys.Clock } fails { sql.Error } {
     let pool: Pool = mem_pool_open(DEFAULT_BUSY_TIMEOUT_MS)?
     defer mem_pool_close(move pool)
@@ -143,8 +145,9 @@ pub layer Memory: sql.Db, Sqlite needs { std.sys.Clock } fails { sql.Error } {
 /// Fresh isolated in-memory SQLite database configured via `MemoryOptions` (custom `busy_ms`,
 /// `stmt_cache`, and optional initial `migrations` applied via `sql.migrate` before entering the
 /// scope). If any migration fails, the database is closed before returning the error. Requires no
-/// `std.sys.Fs` capability; requires `std.sys.Clock` to stamp each statement's UTC wall clock from
-/// `std.sys.Clock.wall()`.
+/// `std.sys.Fs` capability; requires `std.sys.Clock` to stamp the UTC wall clock from
+/// `std.sys.Clock.wall()` before each `run` statement, `run_batch` operation, writer pragma query,
+/// and `commit`, and once on entry to `exec_script`.
 pub layer MemoryWith(options: MemoryOptions): sql.Db, Sqlite needs { std.sys.Clock } fails { sql.Error } {
     let pool: Pool = mem_pool_open_options(options)?
     defer mem_pool_close(move pool)

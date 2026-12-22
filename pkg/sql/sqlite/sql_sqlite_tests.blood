@@ -776,7 +776,7 @@ priv fn cell_i64(rs: bsqlite.RowSet, col: u64) -> Option<i64> {
 }
 
 test "Statement.cancel rejects wrong owner without touching either database pending RETURNING write" {
-    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+    provide { std.sys.MemFs } {
         let db1 = bsqlite.Database.open_memory_rw()?
         defer bsqlite.Database.close(move db1)
         let db2 = bsqlite.Database.open_memory_rw()?

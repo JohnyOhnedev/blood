@@ -47,12 +47,16 @@ test "sql.sqlite stamps CURRENT_TIMESTAMP and datetime('now') from std.sys.Clock
             assert first_text(r0) == "2024-05-06 07:08:20"
             assert first_text(r1) == "2024-05-06 07:08:23"
 
-            // exec_script stamps once on entry (after 2 reads stepping by 3s, clock is at :26).
-            sql.exec_script("INSERT INTO ev(id) VALUES(3)")?
+            // exec_script stamps once on entry even across multiple statements under a stepping clock (:26).
+            std.sys.Clock.Test.set_step(std.time.seconds(3))
+            sql.exec_script("INSERT INTO ev(id) VALUES(3); INSERT INTO ev(id) VALUES(6);")?
+            std.sys.Clock.Test.set_step(std.time.seconds(0))
             assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 3", [])? == "2024-05-06 07:08:26"
+            assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 6", [])? == "2024-05-06 07:08:26"
+            // After 1 read stepping by 3s, clock is at :29; advance 1s to :30.
+            std.sys.Clock.Test.advance(std.time.seconds(1))
 
             // ALTER TABLE ADD ... DEFAULT CURRENT_TIMESTAMP on an empty table uses the stamped clock on insert/read.
-            std.sys.Clock.Test.advance(std.time.seconds(4))
             let _ = sql.exec("CREATE TABLE ev2(id INTEGER PRIMARY KEY)", [])?
             let _ = sql.exec("ALTER TABLE ev2 ADD COLUMN added TEXT DEFAULT CURRENT_TIMESTAMP", [])?
             let _ = sql.exec("INSERT INTO ev2(id) VALUES(1)", [])?
@@ -66,6 +70,29 @@ test "sql.sqlite stamps CURRENT_TIMESTAMP and datetime('now') from std.sys.Clock
             })?
             assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 4", [])? == "2024-05-06 07:08:30"
             assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 5", [])? == "2024-05-06 07:08:35"
+
+            // Prepared .Command paths (batch COMMIT, REINDEX, PRAGMA foreign_key_check) and prepared .Schema
+            // (DROP TABLE FK cascade firing an AFTER DELETE trigger) execute cleanly with the advanced clock.
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            let _ = sql.exec("CREATE INDEX idx_ev_ts ON ev(ts)", [])?
+            let _ = sql.exec("REINDEX idx_ev_ts", [])?
+            let _ = sql.Db.run_batch(.Auto, [
+                sql.BatchOp { kind: .Exec, sql: "BEGIN IMMEDIATE", params: [] },
+                sql.BatchOp { kind: .Exec, sql: "INSERT INTO ev(id) VALUES(7)", params: [] },
+                sql.BatchOp { kind: .Exec, sql: "COMMIT", params: [] },
+            ])?
+            assert sql.scalar<str>("SELECT ts FROM ev WHERE id = 7", [])? == "2024-05-06 07:08:45"
+            let .Rows { rows: fkc } = sql.Db.run(.Auto, .Query, "PRAGMA foreign_key_check", [], 0u64)? else { assert false; return }
+            assert fkc.items.len() == 0u64
+            let _ = sql.exec("CREATE TABLE fp(id INTEGER PRIMARY KEY)", [])?
+            let _ = sql.exec("CREATE TABLE fc(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES fp(id) ON DELETE CASCADE)", [])?
+            let _ = sql.exec("CREATE TABLE fl(ts TEXT)", [])?
+            let _ = sql.exec("CREATE TRIGGER ft AFTER DELETE ON fc BEGIN INSERT INTO fl(ts) VALUES(datetime('now')); END", [])?
+            let _ = sql.exec("INSERT INTO fp(id) VALUES(1)", [])?
+            let _ = sql.exec("INSERT INTO fc(id, pid) VALUES(1, 1)", [])?
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            let _ = sql.exec("DROP TABLE fp", [])?
+            assert sql.scalar<str>("SELECT ts FROM fl", [])? == "2024-05-06 07:08:55"
         }
 
         // MemoryWith migrations also observe std.sys.Clock.
@@ -73,7 +100,7 @@ test "sql.sqlite stamps CURRENT_TIMESTAMP and datetime('now') from std.sys.Clock
             sql.Migration { version: 1i64, name: "init", up: "CREATE TABLE m(id INTEGER PRIMARY KEY, ts TEXT DEFAULT CURRENT_TIMESTAMP); INSERT INTO m(id) VALUES(1);" },
         ]
         provide { MemoryWith(migrations: move migs) } {
-            assert sql.scalar<str>("SELECT ts FROM m WHERE id = 1", [])? == "2024-05-06 07:08:35"
+            assert sql.scalar<str>("SELECT ts FROM m WHERE id = 1", [])? == "2024-05-06 07:08:55"
         }
     }
 
