@@ -2855,7 +2855,11 @@ test "K2 verdicts: k2_verdict_env_for distinguishes unset, empty, and non-empty 
 
 test "K2 verdicts: host crypto-hardware mask flips each native context bit and leaves pure VM key unchanged" {
     let live_mask = k2_host_crypto_hw_mask()
-    assert live_mask <= 15u8
+    assert ((live_mask & 16u8) != 0u8) == std.cpu.has_avx512_v4()
+    assert ((live_mask & 32u8) != 0u8) == std.cpu.has_avx512_vnni()
+    assert ((live_mask & 64u8) != 0u8) == std.cpu.has_avx512_vbmi2()
+    assert ((live_mask & 128u8) != 0u8) == std.cpu.has_avx512_bitalg()
+    if (live_mask & 0xE0u8) != 0u8 { assert (live_mask & 16u8) != 0u8 }
     let zero16: [u8; 16] = [0; 16]
     let key = std.crypto.AesGcmKey.new(zero16)?
     defer { key.wipe() }
@@ -2887,7 +2891,7 @@ test "K2 verdicts: host crypto-hardware mask flips each native context bit and l
         let .Some(ctx_live_explicit) = k2_verdict_context_with_hw(ident, lib_hash, target, policy, K2VerdictContextOpts { direct: false, write_memo: false, host_crypto_hw: live_mask }) else { assert false; return }
         assert ctx_live == ctx_live_explicit
 
-        let masks: Vec<u8> = [0u8, 1u8, 2u8, 4u8, 8u8, 15u8]
+        let masks: Vec<u8> = [0u8, 1u8, 2u8, 4u8, 8u8, 16u8, 32u8, 64u8, 128u8, 15u8, 240u8, 255u8]
         let ctxs: Vec<blood.Hash> = []
         let nkeys: Vec<blood.Hash> = []
         for m in masks {

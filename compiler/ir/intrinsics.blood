@@ -454,9 +454,10 @@ priv const ROW_CRC32_IEEE_UPDATE: Row = Row { id: IntrinsicId.Crc32IeeeUpdate, t
 // behind a software fallback yielding identical output, with `AesGcmKey.has_hw()` as the one public
 // wrapper returning the raw `bool`), reuse the monotonic atomic feature-probe caches of
 // `CryptoSha256Blocks`/`Crc32IeeeUpdate`, and return `false` untouched in both the BIR VM and native
-// comptime (`monotonic_contracts`). `.Native` K2 verdict keys fold in the 4-bit host crypto-HW probe
-// mask (`k2_host_crypto_hw_mask`) so passes do not replay across CPUs with differing ISA support,
-// while `.Vm` and native comptime always return `false`, keeping callers at `TestTier.Pure`.
+// comptime (`monotonic_contracts`). `.Native` K2 verdict keys fold in the 8-bit host hardware probe
+// mask (`k2_host_crypto_hw_mask`; bits 0..3 crypto, bits 4..7 AVX-512) so passes do not replay
+// across CPUs with differing ISA support, while `.Vm` and native comptime always return `false`,
+// keeping callers at `TestTier.Pure`.
 priv const ROW_TRY_CRYPTO_AES_CTR_XOR: Row = Row { id: IntrinsicId.TryCryptoAesCtrXor, total: false, deterministic: true, result: Slot.Absent, args: [Slot.BufWrite, Slot.AnyView, Slot.AnyView, Slot.AnyView], writes_elements: true, transient: true, types: [Want.ByteSlice, Want.ByteSlice, Want.ByteSlice, Want.ByteSlice], ret: Want.Bool }
 priv const ROW_TRY_CRYPTO_GHASH_BLOCKS: Row = Row { id: IntrinsicId.TryCryptoGhashBlocks, total: false, deterministic: true, result: Slot.Absent, args: [Slot.BufWrite, Slot.AnyView, Slot.AnyView], writes_elements: true, transient: true, types: [Want.ByteSlice, Want.ByteSlice, Want.ByteSlice], ret: Want.Bool }
 priv const ROW_TRY_CRYPTO_SHA512_BLOCKS: Row = Row { id: IntrinsicId.TryCryptoSha512Blocks, total: false, deterministic: true, result: Slot.Absent, args: [Slot.BufWrite, Slot.AnyView], writes_elements: true, transient: true, types: [Want.Slice, Want.ByteSlice], ret: Want.Bool }
@@ -477,8 +478,9 @@ priv const ROW_SIMD_USDOT: Row = Row { id: IntrinsicId.SimdUsdot, total: true, d
 priv const ROW_SIMD_COMPRESS: Row = Row { id: IntrinsicId.SimdCompress, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView, Slot.AnyView], types: [Want.Simd, Want.SimdMask], ret: Want.Simd }
 priv const ROW_UNWIND_BEGIN: Row = Row { id: IntrinsicId.UnwindBegin, total: true, deterministic: true, result: Slot.Absent, args: [], types: [], ret: Want.IWord { bits: 32 } }
 priv const ROW_UNWIND_END: Row = Row { id: IntrinsicId.UnwindEnd, total: true, deterministic: true, result: Slot.Unit, args: [Slot.AnyView], types: [Want.IWord { bits: 32 }], ret: Want.Unit }
-// Fail-closed until b257 PR 4 folds the 4 AVX-512 bits into k2_host_crypto_hw_mask (post-v0.0.18).
-priv const ROW_CPU_HAS: Row = Row { id: IntrinsicId.CpuHas, total: true, deterministic: false, result: Slot.Absent, args: [Slot.AnyView], types: [Want.Word { bits: 16 }], ret: Want.Bool }
+// Mirrors `try_crypto_*`: returns `false` in the BIR VM and native comptime (`monotonic_contracts`);
+// `.Native` K2 verdict keys fold the 4 AVX-512 bits into `k2_host_crypto_hw_mask`.
+priv const ROW_CPU_HAS: Row = Row { id: IntrinsicId.CpuHas, total: true, deterministic: true, result: Slot.Absent, args: [Slot.AnyView], types: [Want.Word { bits: 16 }], ret: Want.Bool }
 priv const ROW_INTERRUPT_TAKE: Row = Row { id: IntrinsicId.InterruptTake, total: true, deterministic: false, worker_sync: true, result: Slot.Absent, args: [], types: [], ret: Want.Bool }
 // Ok/Err depends on allocator-defined capacity slack and host BLOOD_RT_GUARD settings.
 priv const ROW_BUF_PUSH_WITHIN_CAP: Row = Row { id: IntrinsicId.BufPushWithinCap, total: true, deterministic: false, result: Slot.Absent, args: [Slot.BufWrite, Slot.Elem], types: [Want.Buf, Want.Elem], ret: Want.ResultUnitT }

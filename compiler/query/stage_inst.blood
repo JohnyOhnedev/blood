@@ -1146,8 +1146,7 @@ priv fn inst_bir_op_nondet(op: compiler.BirOp) -> bool {
         | compiler.BirOp.CellLoad | compiler.BirOp.CellStore | compiler.BirOp.Park
         // Ok/Err depends on allocator-defined capacity slack and host BLOOD_RT_GUARD settings.
         | compiler.BirOp.BufPushWithinCap
-        // Fail-closed until k2_host_crypto_hw_mask folds the 4 AVX-512 bits (b257 PR 4).
-        | compiler.BirOp.InterruptTake | compiler.BirOp.CurrentTid | compiler.BirOp.CpuHas => true
+        | compiler.BirOp.InterruptTake | compiler.BirOp.CurrentTid => true
 
         compiler.BirOp.Const | compiler.BirOp.LoadConstDef | compiler.BirOp.QuoteDef
         | compiler.BirOp.Copy | compiler.BirOp.Unary | compiler.BirOp.Binary
@@ -1179,7 +1178,9 @@ priv fn inst_bir_op_nondet(op: compiler.BirOp) -> bool {
         | compiler.BirOp.RtTrap | compiler.BirOp.RtBindBorrow | compiler.BirOp.AtomicFence | compiler.BirOp.VolatileZero
         | compiler.BirOp.CryptoSha256Blocks | compiler.BirOp.Crc32Ieee
         | compiler.BirOp.CryptoAesCtrXor | compiler.BirOp.CryptoGhashBlocks
-        | compiler.BirOp.CryptoSha512Blocks | compiler.BirOp.CryptoSha1Blocks => false
+        | compiler.BirOp.CryptoSha512Blocks | compiler.BirOp.CryptoSha1Blocks
+        // VM/comptime always return `false`; `.Native` K2 verdict keys fold AVX-512 bits 4..7 into `k2_host_crypto_hw_mask`.
+        | compiler.BirOp.CpuHas => false
     }
 }
 

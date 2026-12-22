@@ -14,10 +14,10 @@ namespace blood.drive;
 const K2_VERDICT_LEAF: str = "k2-verdicts"
 const K2_VERDICT_DOMAIN: str = "b2.drive.k2-verdict.v3"
 const K2_VERDICT_KEY_DOMAIN: str = "b2.drive.k2-verdict.key.v5"
-const K2_VERDICT_CONTEXT_DOMAIN: str = "b2.drive.k2-verdict.context.v7"
+const K2_VERDICT_CONTEXT_DOMAIN: str = "b2.drive.k2-verdict.context.v8"
 const K2_VERDICT_PURE_CONTEXT_DOMAIN: str = "b2.drive.k2-verdict.pure-context.v2"
 const K2_VERDICT_NATIVE_DOMAIN: str = "b2.drive.k2-verdict.native.v4"
-const K2_VERDICT_CC_MEMO_DOMAIN: str = "b2.drive.k2-verdict.cc-memo.v5"
+const K2_VERDICT_CC_MEMO_DOMAIN: str = "b2.drive.k2-verdict.cc-memo.v6"
 const K2_VERDICT_NATIVE_MEMO_DOMAIN: str = "b2.drive.k2-verdict.native-memo.v1"
 const K2_VERDICT_FILE_LIMIT: u64 = 1048576
 /// Byte ceiling for a per-row native file-stamp memo (fits `K2_VERDICT_TREE_FILES` entries plus framing).
@@ -467,11 +467,14 @@ priv fn k2_try_crypto_ghash(mut tag: [u8], h: [u8], blocks: [u8]) -> bool = @int
 priv fn k2_try_crypto_sha512(mut state: [u64], blocks: [u8]) -> bool = @intrinsic("try_crypto_sha512_blocks");
 priv fn k2_try_crypto_sha1(mut state: [u32], blocks: [u8]) -> bool = @intrinsic("try_crypto_sha1_blocks");
 
-/// 4-bit host crypto-hardware probe mask matching the native `try_crypto_*` intrinsics:
-/// bit 0 = AES-CTR, bit 1 = GHASH, bit 2 = SHA-512, bit 3 = SHA-1. Each probe passes an empty
-/// payload with valid minimum-length buffers so the dispatchers evaluate only CPU availability
-/// (reusing their cached probes), preventing native passes that observe the raw `bool` (such as
-/// `std.crypto.AesGcmKey.has_hw()`) from replaying across CPUs with different ISA support.
+/// 8-bit host hardware probe mask: bits 0..3 = AES-CTR, GHASH, SHA-512, SHA-1 matching the native
+/// `try_crypto_*` intrinsics, and bits 4..7 = AVX-512 v4, VNNI, VBMI2, BITALG via
+/// `std.cpu.has_avx512_*`, matching `TARGET_FEATURE_*` shifted left by 4. Each crypto probe passes
+/// an empty payload with valid minimum-length buffers so the dispatchers evaluate only CPU
+/// availability (reusing their cached probes), preventing native passes that observe the raw
+/// `bool` (such as `std.crypto.AesGcmKey.has_hw()`) or probe ISA support from replaying across
+/// CPUs with differing ISA support. Bits 4..7 stay `0` when probed under the BIR VM,
+/// `monotonic_contracts`, non-x86-64, macOS x86-64, or disabled baseline/feature flags.
 fn k2_host_crypto_hw_mask() -> u8 {
     let empty: [u8; 1] = [0]
     let rk: [u8; 176] = [0; 176]
@@ -484,6 +487,10 @@ fn k2_host_crypto_hw_mask() -> u8 {
     if k2_try_crypto_ghash(mut tag, zero16, b"") { mask = mask | 2u8 }
     if k2_try_crypto_sha512(mut s512, b"") { mask = mask | 4u8 }
     if k2_try_crypto_sha1(mut s1, b"") { mask = mask | 8u8 }
+    if std.cpu.has_avx512_v4() { mask = mask | 16u8 }
+    if std.cpu.has_avx512_vnni() { mask = mask | 32u8 }
+    if std.cpu.has_avx512_vbmi2() { mask = mask | 64u8 }
+    if std.cpu.has_avx512_bitalg() { mask = mask | 128u8 }
     mask
 }
 
