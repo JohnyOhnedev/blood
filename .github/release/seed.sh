@@ -18,6 +18,7 @@
 [ $# -eq 1 ] || die "usage: seed.sh <platform>"
 platform=$1
 [[ "$platform" =~ ^[a-z0-9_-]+$ ]] || die "Invalid seed platform: $platform"
+repo_root="${GITHUB_WORKSPACE:-$(pwd)}"
 
 manifest=$(seed_manifest_path)
 validate_seed_manifest "$manifest"
@@ -76,6 +77,25 @@ fi
 chmod +x blood
 if [ -f blood-dev ] && [ ! -L blood-dev ]; then
   chmod +x blood-dev
+fi
+
+# Fork bootstrap hook for tool-windows-release's emit-win64-ir job: run the released Linux
+# seed inside the minimal compiler workspace (std, compiler, pkg/*) so --emit-ir compiles
+# blood.drive.main with compiler trust, and wrap the seed binary to execute there.
+if [ "${GITHUB_JOB:-}" = "emit-win64-ir" ] && [ -n "${RUNNER_TEMP:-}" ] &&
+  [ -f "$repo_root/apps/bloodc/package.blood" ] && [ -f "$repo_root/compiler/package.blood" ]; then
+  boot_ws="$RUNNER_TEMP/bootstrap-ws"
+  sh "$repo_root/tools/stage-bootstrap-ws.sh" "$boot_ws" "$repo_root" > /dev/null
+  if [ -f "$dir/blood" ]; then
+    mv -f "$dir/blood" "$dir/blood-real"
+    chmod +x "$dir/blood-real"
+    cat > "$dir/blood" <<EOF
+#!/bin/sh
+cd "$boot_ws" || exit 1
+exec "$dir/blood-real" "\$@"
+EOF
+    chmod +x "$dir/blood"
+  fi
 fi
 
 if [ -n "${GITHUB_PATH:-}" ]; then

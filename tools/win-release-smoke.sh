@@ -30,6 +30,14 @@ fail() { printf 'FAIL  %s: %s\n' "$tool" "$*" >&2; exit 1; }
 
 # 1. It starts and names itself.
 ver=$("$exe" --version 2>&1) || fail "--version exited $? ($ver)"
+if [ "$tool" = "bloodc" ]; then
+    case $ver in
+        "blood 0.0.19 "*|"blood 0.0.19") ;;
+        *) fail "--version printed '$ver', not 'blood 0.0.19'" ;;
+    esac
+    printf 'ok    %s --version: %s\n' "$tool" "$ver"
+    exit 0
+fi
 case $ver in
     "$tool "*) ;;
     *) fail "--version printed '$ver', not '$tool <version>'" ;;

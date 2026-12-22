@@ -23,3 +23,4 @@ bbat	A cat clone with syntax highlighting, git marks and paging, in Blood.
 bsed	A sed implementation for scripted stream edits in the C locale.
 bsort	A drop-in POSIX and GNU sort with in-place keys and spills, in Blood.
 blood-tools	Switch everyday Unix tools (rg, fd, du, jq, awk) to pure-Blood drop-ins via PATH shims or shell aliases.
+bloodc	The Blood compiler (bootstrap build), in Blood.

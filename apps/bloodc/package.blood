@@ -1,0 +1,10 @@
+/// Bootstrap package for building the Blood compiler through tool-windows-release.
+/// The emit job's seed.sh hook redirects the seed compiler at a pristine minimal compiler
+/// workspace (std, compiler, pkg/*), so this manifest only satisfies the workflow resolver.
+Package {
+    name: "blood"
+    entry: "blood.drive.main"
+    batches: [
+        Batch { name: "stub", include: ["apps/bloodc/stub.blood"] }
+    ]
+}
