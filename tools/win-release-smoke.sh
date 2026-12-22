@@ -36,32 +36,84 @@ if [ "$tool" = "bloodc" ]; then
         *) fail "--version printed '$ver', not 'blood 0.0.19'" ;;
     esac
     printf 'ok    %s --version: %s\n' "$tool" "$ver"
-    # Bootstrap stage: this B0 cross-emitted compiler builds the optimized B1 blood.exe
-    # from this checkout on the Windows runner. The B1 exe is staged beside the tool zip
-    # inside RUNNER_TEMP/tool-win-dist so the workflow's artifact upload carries it out.
+    # Release stage: this B0 was cross-emitted from the checkout; fetch the optimized B1
+    # built by the previous bootstrap run, then use B1 to build bdev.exe, seal the K2
+    # std-store, stage share/README, and package the full Windows compiler archive.
+    # The archive is staged beside the tool zip inside RUNNER_TEMP/tool-win-dist under a
+    # non-.zip name so the workflow's strict tool gate ignores it but the artifact upload
+    # carries it out.
     [ -n "${RUNNER_TEMP:-}" ] || fail "RUNNER_TEMP is unset"
     temp_u=$(cygpath -u "$RUNNER_TEMP") || fail "cannot convert RUNNER_TEMP"
     dist_u="$temp_u/tool-win-dist"
-    b1_dir="$temp_u/b1-build"
-    mkdir -p "$dist_u" "$b1_dir" || fail "cannot create staging directories"
-    # The bootstrap apps/bloodc manifest shares the compiler's package name; drop it so
-    # the full workspace resolves cleanly (it is not part of the B1 compiler closure).
-    rm -rf -- apps/bloodc .blood || fail "cannot clear bootstrap manifest/store"
-    export BLOOD_WIN_DIRECT_LLD=1
-    printf 'bloodc bootstrap: building B1 blood.exe with %s\n' "$ver"
-    t0=$(date +%s)
-    "$exe" build blood.drive.main -o "$(cygpath -m "$b1_dir/blood.exe")" \
-        || fail "B0 build blood.drive.main failed"
-    t1=$(date +%s)
-    b1="$b1_dir/blood.exe"
-    [ -f "$b1" ] || fail "B0 build produced no blood.exe"
+    work_u="$temp_u/b1-release"
+    mkdir -p "$dist_u" "$work_u" || fail "cannot create staging directories"
+    b1="$work_u/blood.exe"
+    b1_url="https://github.com/JohnyOhnedev/blood/releases/download/win-bootstrap-tools/b1-blood.exe"
+    printf 'bloodc release: downloading B1 from %s\n' "$b1_url"
+    curl.exe -fsSL --retry 5 --retry-delay 3 -o "$(cygpath -m "$b1")" "$b1_url" \
+        || fail "cannot download B1"
+    [ -f "$b1" ] || fail "downloaded B1 is missing"
+    chmod +x "$b1" 2>/dev/null || :
     b1ver=$("$b1" --version 2>&1) || fail "B1 --version exited $? ($b1ver)"
     case $b1ver in
         "blood 0.0.19 "*|"blood 0.0.19") ;;
         *) fail "B1 --version printed '$b1ver'" ;;
     esac
-    cp -- "$b1" "$dist_u/b1-blood.exe.bin" || fail "cannot stage B1 exfil"
-    printf 'ok    bloodc B1 built in %ss: %s\n' "$((t1 - t0))" "$b1ver"
+    printf 'ok    downloaded B1: %s\n' "$b1ver"
+    # The bootstrap apps/bloodc manifest shares the compiler's package name; drop it so
+    # the full workspace resolves cleanly.
+    rm -rf -- apps/bloodc .blood || fail "cannot clear bootstrap manifest/store"
+    export BLOOD_WIN_DIRECT_LLD=1
+    repo_w=$(cygpath -m "$(pwd)")
+
+    bdev="$work_u/bdev.exe"
+    printf 'bloodc release: building bdev.exe with B1\n'
+    t0=$(date +%s)
+    "$b1" build bdev.main -o "$(cygpath -m "$bdev")" || fail "B1 build bdev.main failed"
+    [ -f "$bdev" ] || fail "B1 build produced no bdev.exe"
+    "$bdev" --version >/dev/null 2>&1 || fail "bdev --version failed"
+    t1=$(date +%s)
+    printf 'ok    built bdev.exe in %ss\n' "$((t1 - t0))"
+
+    stdstore="$work_u/std-store"
+    printf 'bloodc release: sealing std-store with B1\n'
+    t0=$(date +%s)
+    "$b1" build --std-store "$(cygpath -m "$stdstore")" || fail "B1 build --std-store failed"
+    [ -f "$stdstore/sysroot.k2" ] || fail "std-store has no sysroot.k2"
+    if find "$stdstore" -name '*.pdb' -print | grep -q .; then
+        fail "sealed std-store leaked .pdb file(s)"
+    fi
+    t1=$(date +%s)
+    printf 'ok    sealed std-store in %ss\n' "$((t1 - t0))"
+
+    share="$work_u/share"
+    readme="$work_u/README.md"
+    printf 'bloodc release: staging share and README\n'
+    sh tools/stage-compiler-share.sh --stage --root "$repo_w" --version 0.0.19 \
+        --bdev "$(cygpath -m "$bdev")" --share-out "$(cygpath -m "$share")" \
+        --readme-out "$(cygpath -m "$readme")" || fail "stage-compiler-share.sh failed"
+    [ -f "$share/skill/SKILL.md" ] || fail "staged share has no skill/SKILL.md"
+
+    outdir="$work_u/dist"
+    mkdir -p "$outdir" || fail "cannot create dist dir"
+    printf 'bloodc release: packaging full Windows archive\n'
+    t0=$(date +%s)
+    pwsh -NoProfile -File tools/install/package-windows.ps1 \
+        -Version 0.0.19 \
+        -BloodExe "$(cygpath -m "$b1")" \
+        -BdevExe "$(cygpath -m "$bdev")" \
+        -StdStoreDir "$(cygpath -m "$stdstore")" \
+        -ReadmePath "$(cygpath -m "$readme")" \
+        -ShareDir "$(cygpath -m "$share")" \
+        -OutDir "$(cygpath -m "$outdir")" || fail "package-windows.ps1 failed"
+    zip="$outdir/blood-0.0.19-windows-x86_64.zip"
+    sums="$outdir/SHA256SUMS.txt"
+    [ -f "$zip" ] || fail "packaged archive missing"
+    [ -f "$sums" ] || fail "packaged SHA256SUMS.txt missing"
+    cp -- "$zip" "$dist_u/blood-0.0.19-windows-x86_64.zip.bin" || fail "cannot stage release zip"
+    cp -- "$sums" "$dist_u/blood-SHA256SUMS.txt.bin" || fail "cannot stage release sums"
+    t1=$(date +%s)
+    printf 'ok    packaged full release in %ss: %s\n' "$((t1 - t0))" "$(cat "$sums")"
     exit 0
 fi
 case $ver in
