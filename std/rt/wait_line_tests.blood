@@ -1,0 +1,431 @@
+/// Unit and concurrency tests for `std/rt/wait_line.blood`.
+namespace std.rt;
+
+priv fn wl_assert_no_pin(move opt: Option<FirePin>) {
+    match move opt {
+        .None => (),
+        .Some(pin) => {
+            let _ = wait_notify(move pin)
+            assert false
+        },
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn wl_zero_alloc_roundtrip(round_a: u64, line_a: u64) {
+    let gen: u64 = wait_round_reset(round_a, 99u64, WAIT_DEADLINE_NONE)
+    let arm_a: u64 = wait_round_arm_at(round_a, 0u32)
+    wait_arm_init(arm_a, round_a, gen, 0u32, WAIT_ARM_SOURCE)
+    wait_line_push_back(line_a, arm_a)
+    let .Some(pin) = wait_arm_try_claim(arm_a, WAIT_CLAIM_FIRST) else {
+        rt_trap(TRAP_ASSERTION_FAILED, 0u64)
+        return
+    }
+    let _ = wait_line_unlink(line_a, arm_a)
+    let _ = wait_notify(move pin)
+    let _ = wait_round_park_native(round_a)
+    wait_round_retire(round_a)
+}
+
+test "wait_line: layout offsets, ctl packing, generation advance, and deadline clamping" {
+    assert WAIT_LINE_BYTES == 16u64
+    assert WAIT_ARM_BYTES == 64u64
+    assert WAIT_ROUND_BYTES == 64u64
+    assert WAIT_ROUND_UOWNER + 8u64 == WAIT_ROUND_BYTES
+
+    let ctl: u64 = wait_ctl_pack(WAIT_STATE_PARKED, WAIT_FLAG_CANCELLED | WAIT_FLAG_PUBLISHED, 123u64, WAIT_GEN_MAX)
+    assert wait_ctl_state(ctl) == WAIT_STATE_PARKED
+    assert wait_ctl_refs(ctl) == 123u64
+    assert wait_ctl_gen(ctl) == WAIT_GEN_MAX
+    assert (ctl & WAIT_FLAG_CANCELLED) != 0u64
+    assert (ctl & WAIT_FLAG_PUBLISHED) != 0u64
+    assert (ctl & WAIT_FLAG_ABORTED) == 0u64
+
+    assert wait_gen_next(0u64) == 1u64
+    assert wait_gen_next(41u64) == 42u64
+    assert wait_deadline_from(std.u64.MAX - 5u64, 100u64) == WAIT_DEADLINE_MAX_FINITE
+    assert wait_deadline_from(1000u64, 250u64) == 1250u64
+    assert wait_deadline_min(500u64, WAIT_DEADLINE_NONE) == 500u64
+    assert wait_deadline_min(WAIT_DEADLINE_NONE, 500u64) == 500u64
+    assert wait_deadline_min(200u64, 500u64) == 200u64
+    assert wait_initial_rem_ns(86_400_000_000_000u64, 0u64) == 0u64
+    assert wait_initial_rem_ns(1000u64, 1000u64) == 0u64
+    assert wait_initial_rem_ns(1000u64, 1200u64) == 0u64
+    assert wait_initial_rem_ns(1250u64, 1000u64) == 250u64
+}
+
+test "wait_line: FIFO push_back, idempotent unlink, pop_front, and take_all" {
+    let line_a: u64 = cell_alloc_aligned(WAIT_LINE_BYTES, 8u64)
+    assert line_a != 0u64
+    defer cell_free_aligned(line_a, 8u64)
+    wait_line_init(line_a)
+    assert wait_line_is_empty(line_a)
+
+    let round_a: u64 = wait_round_alloc(3u32, WAIT_BACKEND_NATIVE, 0u64, WAIT_DEADLINE_NONE)
+    assert round_a != 0u64
+    let a0: u64 = wait_round_arm_at(round_a, 0u32)
+    let a1: u64 = wait_round_arm_at(round_a, 1u32)
+    let a2: u64 = wait_round_arm_at(round_a, 2u32)
+
+    wait_line_push_back(line_a, a0)
+    wait_line_push_back(line_a, a1)
+    wait_line_push_back(line_a, a2)
+    assert !wait_line_is_empty(line_a)
+    assert wait_arm_is_linked(a0) && wait_arm_is_linked(a1) && wait_arm_is_linked(a2)
+    assert wait_line_head(line_a) == a0
+    assert wait_arm_next(a0) == a1
+    assert wait_arm_next(a1) == a2
+    assert wait_arm_next(a2) == 0u64
+
+    // Middle unlink is O(1) and idempotent.
+    assert wait_line_unlink(line_a, a1)
+    assert !wait_line_unlink(line_a, a1)
+    assert !wait_arm_is_linked(a1)
+    assert wait_arm_next(a0) == a2
+
+    // Pop front returns oldest remaining arm.
+    assert wait_line_pop_front(line_a) == a0
+    assert wait_line_head(line_a) == a2
+
+    // take_all detaches remaining arm with WAIT_ARM_DETACHED_BIT.
+    wait_line_push_back(line_a, a0)
+    let detached: u64 = wait_line_take_all(line_a)
+    assert wait_line_is_empty(line_a)
+    assert detached == a2
+    assert wait_arm_next(a2) == a0
+    assert !wait_arm_is_linked(a2) && !wait_arm_is_linked(a0)
+    assert !wait_line_unlink(line_a, a2)
+
+    wait_round_retire(round_a)
+    wait_round_free(round_a)
+}
+
+test "wait_line: exclusive claim wins once, stale gen rejected, cancel keeps committed claim" {
+    let round_a: u64 = wait_round_alloc(2u32, WAIT_BACKEND_NATIVE, 7u64, WAIT_DEADLINE_NONE)
+    assert round_a != 0u64
+    let a0: u64 = wait_round_arm_at(round_a, 0u32)
+    let a1: u64 = wait_round_arm_at(round_a, 1u32)
+
+    // First claim wins; second claim on another arm fails without leaking firing_ref.
+    let .Some(pin0) = wait_arm_try_claim(a0, WAIT_CLAIM_FIRST) else { assert false; return }
+    assert fire_pin_round(pin0) == round_a
+    assert fire_pin_tag(pin0) == WAIT_CLAIM_FIRST
+    assert wait_ctl_refs(wait_round_ctl(round_a)) == 1u64
+    wl_assert_no_pin(move wait_arm_try_claim(a1, WAIT_CLAIM_FIRST + 2u32))
+    assert wait_ctl_refs(wait_round_ctl(round_a)) == 1u64
+
+    // Cancellation arriving after a claim sets WAIT_FLAG_CANCELLED without erasing the claim.
+    let .Some(cpin) = wait_round_try_cancel(round_a, 1u64) else { assert false; return }
+    assert wait_round_is_cancelled(round_a)
+    assert wait_round_claim(round_a) == WAIT_CLAIM_FIRST
+    assert wait_ctl_refs(wait_round_ctl(round_a)) == 2u64
+
+    assert !wait_notify(move pin0)
+    assert !wait_notify(move cpin)
+    assert (wait_round_ctl(round_a) & WAIT_FLAG_PUBLISHED) != 0u64
+    assert wait_ctl_refs(wait_round_ctl(round_a)) == 0u64
+
+    // Native park returns Woken (not Cancelled) because an exclusive claim already won.
+    assert wait_round_park_native(round_a) == WaitParkStatus.Woken
+
+    wait_round_retire(round_a)
+    let gen2: u64 = wait_round_reset(round_a, 8u64, WAIT_DEADLINE_NONE)
+    assert gen2 == 2u64
+    assert wait_round_claim(round_a) == WAIT_CLAIM_NONE
+    assert !wait_round_is_cancelled(round_a)
+
+    // wait_round_reset automatically updated trailing arm a0 to gen=2 and cleared any detached bit.
+    assert atomic_load_at<u64>(a0 + WAIT_ARM_GEN, std.sync.Ordering.Relaxed) == gen2
+    assert atomic_load_at<u64>(a0 + WAIT_ARM_LINE, std.sync.Ordering.Relaxed) == 0u64
+    // A standalone stale arm carrying gen=1 cannot wake or claim the reset round.
+    let stale_a: u64 = cell_alloc_aligned(WAIT_ARM_BYTES, 8u64)
+    assert stale_a != 0u64
+    defer cell_free_aligned(stale_a, 8u64)
+    wait_arm_init(stale_a, round_a, 1u64, 0u32, WAIT_ARM_SOURCE)
+    wl_assert_no_pin(move wait_arm_try_wake(stale_a))
+    wl_assert_no_pin(move wait_arm_try_claim(stale_a, WAIT_CLAIM_FIRST))
+    wl_assert_no_pin(move wait_round_try_cancel(round_a, 1u64))
+
+    // Auto-reset arm a0 (gen=2) succeeds without manual re-init.
+    let .Some(wpin) = wait_arm_try_wake(a0) else { assert false; return }
+    let _ = wait_notify(move wpin)
+    wait_round_retire(round_a)
+    wait_round_free(round_a)
+}
+
+test "wait_line: two-phase continuation park handoff (PARKING->READY race and PARKED->READY once)" {
+    let round_a: u64 = wait_round_alloc(1u32, WAIT_BACKEND_CONT, 0xCAFEu64, WAIT_DEADLINE_NONE)
+    assert round_a != 0u64
+    let a0: u64 = wait_round_arm_at(round_a, 0u32)
+
+    // Case 1: notifier arrives during PARKING -> commit_park_coop returns false so scheduler requeues.
+    assert wait_round_begin_park_coop(round_a)
+    let .Some(p1) = wait_arm_try_wake(a0) else { assert false; return }
+    assert !wait_notify(move p1)
+    assert !wait_round_commit_park_coop(round_a)
+    assert wait_round_mark_running(round_a)
+    wait_round_retire(round_a)
+
+    // Case 2: clean PARKED transition -> exactly one of two racing wakers returns true.
+    let g2: u64 = wait_round_reset(round_a, 0xCAFEu64, WAIT_DEADLINE_NONE)
+    wait_arm_init(a0, round_a, g2, 0u32, WAIT_ARM_SOURCE)
+    assert wait_round_begin_park_coop(round_a)
+    assert wait_round_commit_park_coop(round_a)
+    let .Some(wa) = wait_arm_try_wake(a0) else { assert false; return }
+    let .Some(wb) = wait_arm_try_wake(a0) else { assert false; return }
+    let r_a: bool = wait_notify(move wa)
+    let r_b: bool = wait_notify(move wb)
+    assert (r_a && !r_b) || (!r_a && r_b)
+    assert wait_round_mark_running(round_a)
+
+    // Case 3: cancel before begin_park_coop rejects suspension immediately.
+    let _ = wait_round_rearm(round_a)
+    let .Some(cp) = wait_round_try_cancel(round_a, g2) else { assert false; return }
+    assert !wait_round_begin_park_coop(round_a)
+    assert !wait_notify(move cp)
+
+    wait_round_retire(round_a)
+    wait_round_free(round_a)
+}
+
+test "wait_line: abort_trap blocks late claims and marks round aborted/retiring" {
+    let round_a: u64 = wait_round_alloc(1u32, WAIT_BACKEND_NATIVE, 0u64, WAIT_DEADLINE_NONE)
+    assert round_a != 0u64
+    let a0: u64 = wait_round_arm_at(round_a, 0u32)
+
+    wait_round_abort_trap(round_a)
+    assert wait_round_claim(round_a) == WAIT_CLAIM_ABORTED
+    assert (wait_round_ctl(round_a) & WAIT_FLAG_ABORTED) != 0u64
+    wl_assert_no_pin(move wait_arm_try_claim(a0, WAIT_CLAIM_FIRST))
+    wl_assert_no_pin(move wait_arm_try_wake(a0))
+    wl_assert_no_pin(move wait_round_try_cancel(round_a, 1u64))
+    assert wait_round_park_native(round_a) == WaitParkStatus.Aborted
+
+    wait_round_retire(round_a)
+    wait_round_free(round_a)
+}
+
+test "wait_line: reset and notify roundtrip allocates zero heap bytes" {
+    let line_a: u64 = cell_alloc_aligned(WAIT_LINE_BYTES, 8u64)
+    let round_a: u64 = wait_round_alloc(1u32, WAIT_BACKEND_NATIVE, 0u64, WAIT_DEADLINE_NONE)
+    assert line_a != 0u64 && round_a != 0u64
+    wait_line_init(line_a)
+    wait_round_retire(round_a)
+    wl_zero_alloc_roundtrip(round_a, line_a)
+    wait_round_free(round_a)
+    cell_free_aligned(line_a, 8u64)
+}
+
+test "wait_line: two-line select with losing-arm relay wakes second waiter on line B" {
+    let line_a: u64 = cell_alloc_aligned(WAIT_LINE_BYTES, 8u64)
+    let line_b: u64 = cell_alloc_aligned(WAIT_LINE_BYTES, 8u64)
+    let w1: u64 = wait_round_alloc(2u32, WAIT_BACKEND_NATIVE, 1u64, WAIT_DEADLINE_NONE)
+    let w2: u64 = wait_round_alloc(1u32, WAIT_BACKEND_NATIVE, 2u64, WAIT_DEADLINE_NONE)
+    assert line_a != 0u64 && line_b != 0u64 && w1 != 0u64 && w2 != 0u64
+    defer cell_free_aligned(line_a, 8u64)
+    defer cell_free_aligned(line_b, 8u64)
+    wait_line_init(line_a)
+    wait_line_init(line_b)
+
+    let w1_a: u64 = wait_round_arm_at(w1, 0u32)
+    let w1_b: u64 = wait_round_arm_at(w1, 1u32)
+    let w2_b: u64 = wait_round_arm_at(w2, 0u32)
+    wait_line_push_back(line_a, w1_a)
+    wait_line_push_back(line_b, w1_b)
+    wait_line_push_back(line_b, w2_b)
+
+    // Both A and B notify w1 (coalesced on w1); w1 takes A and leaves both lines.
+    let .Some(pa) = wait_arm_try_wake(w1_a) else { assert false; return }
+    let .Some(pb) = wait_arm_try_wake(w1_b) else { assert false; return }
+    let _ = wait_notify(move pa)
+    let _ = wait_notify(move pb)
+    assert wait_round_park_native(w1) == WaitParkStatus.Woken
+    assert wait_line_unlink(line_a, w1_a)
+    assert wait_line_unlink(line_b, w1_b)
+
+    // Mandatory losing-arm relay on line B wakes w2.
+    let next_b: u64 = wait_line_head(line_b)
+    assert next_b == w2_b
+    let .Some(pr) = wait_arm_try_wake(next_b) else { assert false; return }
+    let _ = wait_notify(move pr)
+    assert wait_round_park_native(w2) == WaitParkStatus.Woken
+    assert wait_line_unlink(line_b, w2_b)
+
+    wait_round_retire(w1)
+    wait_round_retire(w2)
+    wait_round_free(w1)
+    wait_round_free(w2)
+}
+
+test "wait_line: wake cap 4094 reserves slot 4095 for the first cancel wake" {
+    let round_a: u64 = wait_round_alloc(1u32, WAIT_BACKEND_CONT, 0u64, WAIT_DEADLINE_NONE)
+    assert round_a != 0u64
+    let a0: u64 = wait_round_arm_at(round_a, 0u32)
+    let pins = Vec.new_linear<FirePin>()
+    for _ in 0u64..WAIT_WAKE_REF_CAP {
+        let .Some(p) = wait_arm_try_wake(a0) else { assert false; break }
+        pins.push_linear(move p)
+    }
+    assert wait_ctl_refs(wait_round_ctl(round_a)) == WAIT_WAKE_REF_CAP
+    wl_assert_no_pin(move wait_arm_try_wake(a0))
+    wl_assert_no_pin(move wait_arm_try_claim(a0, WAIT_CLAIM_FIRST))
+    // First cancel takes the reserved 4095th slot and receives a guaranteed wake pin.
+    let .Some(cpin) = wait_round_try_cancel(round_a, 1u64) else { assert false; return }
+    assert wait_round_is_cancelled(round_a)
+    assert wait_ctl_refs(wait_round_ctl(round_a)) == WAIT_FIRING_REF_MAX
+    // A second cancel while at 4095 returns None (first cancel already holds its wake pin).
+    wl_assert_no_pin(move wait_round_try_cancel(round_a, 1u64))
+    let _ = wait_notify(move cpin)
+
+    Vec.drain_with<FirePin>(move pins, |move p| { let _ = wait_notify(move p) })
+    assert wait_ctl_refs(wait_round_ctl(round_a)) == 0u64
+    wait_round_retire(round_a)
+    wait_round_free(round_a)
+}
+
+priv fn wl_stress_claim(round_a: u64, arm_a: u64, tag: u32, payload_a: u64, wins_a: u64) {
+    match move wait_arm_try_claim(arm_a, tag) {
+        .None => (),
+        .Some(pin) => {
+            atomic_store_at<u64>(payload_a, tag.to_u64() * 10u64, std.sync.Ordering.Relaxed)
+            let _ = atomic_fetch_add_at<u64>(wins_a, 1u64, std.sync.Ordering.Relaxed)
+            let _ = wait_notify(move pin)
+        },
+    }
+}
+
+@timeout(ms: 15000)
+test "wait_line: native concurrent claims elect exactly one winner and publish payload" {
+    if std.rt.fibers_active() { return }
+    provide { std.tasks.PoolTasks } {
+        let round_a: u64 = wait_round_alloc(4u32, WAIT_BACKEND_NATIVE, 0u64, WAIT_DEADLINE_NONE)
+        let scratch: u64 = cell_alloc_aligned(16u64, 8u64)
+        assert round_a != 0u64 && scratch != 0u64
+        defer cell_free_aligned(scratch, 8u64)
+        wait_round_retire(round_a)
+        for iter in 0u64..200u64 {
+            let gen: u64 = wait_round_reset(round_a, iter, WAIT_DEADLINE_NONE)
+            atomic_store_at<u64>(scratch, 0u64, std.sync.Ordering.Relaxed)
+            atomic_store_at<u64>(scratch + 8u64, 0u64, std.sync.Ordering.Relaxed)
+            for i in 0u32..4u32 {
+                wait_arm_init(wait_round_arm_at(round_a, i), round_a, gen, i, WAIT_ARM_SOURCE)
+            }
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for i in 0u32..4u32 {
+                    let arm_a: u64 = wait_round_arm_at(round_a, i)
+                    let tag: u32 = WAIT_CLAIM_FIRST + i * 2u32
+                    tasks.push_linear(fork { wl_stress_claim(round_a, arm_a, tag, scratch, scratch + 8u64) })
+                }
+                assert wait_round_park_native(round_a) == WaitParkStatus.Woken
+                let winner: u32 = wait_round_claim(round_a)
+                assert winner >= WAIT_CLAIM_FIRST
+                wait_round_wait_published(round_a)
+                assert atomic_load_at<u64>(scratch, std.sync.Ordering.Acquire) == winner.to_u64() * 10u64
+                Vec.drain_with<std.tasks.Task<(), std.tasks.NoError>>(move tasks, |move t| std.tasks.Task.join_ok(move t))
+            }
+            assert atomic_load_at<u64>(scratch + 8u64, std.sync.Ordering.Acquire) == 1u64
+            wait_round_retire(round_a)
+        }
+        wait_round_free(round_a)
+    }
+}
+
+@timeout(ms: 10000)
+test "wait_line: native finite deadline expires cleanly" {
+    provide { std.tasks.PoolTasks } {
+        let _ = std.rt.pool_width()
+        let now: u64 = monotonic_ns()
+        if now == 0u64 { return }
+        let dl: u64 = wait_deadline_from(now, 5_000_000u64)
+        let round_a: u64 = wait_round_alloc(0u32, WAIT_BACKEND_NATIVE, 0u64, dl)
+        assert round_a != 0u64
+        assert wait_round_park_native(round_a) == WaitParkStatus.TimedOut
+        assert wait_round_claim(round_a) == WAIT_CLAIM_TIMEOUT
+        assert monotonic_ns() >= dl
+        wait_round_retire(round_a)
+        wait_round_free(round_a)
+    }
+}
+
+priv fn wl_claim_and_delay_publish(arm_a: u64, payload_a: u64, gate_a: u64, val: u64) {
+    let .Some(pin) = wait_arm_try_claim(arm_a, WAIT_CLAIM_FIRST) else { return }
+    atomic_store_at<u32>(gate_a, 1u32, std.sync.Ordering.Release)
+    while atomic_load_at<u32>(gate_a, std.sync.Ordering.Acquire) == 1u32 {
+        pool_yield_now()
+    }
+    park_point(gate_a, 2u32, Option<u64>.Some(3_000_000u64))
+    atomic_store_at<u64>(payload_a, val, std.sync.Ordering.Relaxed)
+    let _ = wait_notify(move pin)
+}
+
+@timeout(ms: 10000)
+test "wait_line: cancel arriving before claim publish still waits for payload publication" {
+    if std.rt.fibers_active() { return }
+    provide { std.tasks.PoolTasks } {
+        let round_a: u64 = wait_round_alloc(1u32, WAIT_BACKEND_NATIVE, 0u64, WAIT_DEADLINE_NONE)
+        let scratch: u64 = cell_alloc_aligned(16u64, 8u64)
+        assert round_a != 0u64 && scratch != 0u64
+        defer cell_free_aligned(scratch, 8u64)
+        let payload_a: u64 = scratch
+        let gate_a: u64 = scratch + 8u64
+        atomic_store_at<u64>(payload_a, 0u64, std.sync.Ordering.Relaxed)
+        atomic_store_at<u32>(gate_a, 0u32, std.sync.Ordering.Relaxed)
+        let a0: u64 = wait_round_arm_at(round_a, 0u32)
+
+        scope {
+            let t = fork { wl_claim_and_delay_publish(a0, payload_a, gate_a, 0xBEEFu64) }
+            while atomic_load_at<u32>(gate_a, std.sync.Ordering.Acquire) == 0u32 {
+                pool_yield_now()
+            }
+            // Sender holds claim without publishing yet; cancel fires READY while unpublished.
+            match move wait_round_try_cancel(round_a, 1u64) {
+                .Some(cpin) => { let _ = wait_notify(move cpin) },
+                .None => { assert false },
+            }
+            assert wait_ctl_state(wait_round_ctl(round_a)) == WAIT_STATE_READY
+            assert (wait_round_ctl(round_a) & WAIT_FLAG_PUBLISHED) == 0u64
+            atomic_store_at<u32>(gate_a, 2u32, std.sync.Ordering.Release)
+            // Must return Woken (not Cancelled) and only after payload is published.
+            assert wait_round_park_native(round_a) == WaitParkStatus.Woken
+            assert (wait_round_ctl(round_a) & WAIT_FLAG_PUBLISHED) != 0u64
+            assert atomic_load_at<u64>(payload_a, std.sync.Ordering.Acquire) == 0xBEEFu64
+            std.tasks.Task.join_ok(move t)
+        }
+        wait_round_retire(round_a)
+        wait_round_free(round_a)
+    }
+}
+
+test "wait_line: detached cancel chain fires pinned rounds and drops firing_ref" {
+    let line_a: u64 = cell_alloc_aligned(WAIT_LINE_BYTES, 8u64)
+    let r1: u64 = wait_round_alloc(1u32, WAIT_BACKEND_NATIVE, 1u64, WAIT_DEADLINE_NONE)
+    let r2: u64 = wait_round_alloc(1u32, WAIT_BACKEND_CONT, 2u64, WAIT_DEADLINE_NONE)
+    assert line_a != 0u64 && r1 != 0u64 && r2 != 0u64
+    defer cell_free_aligned(line_a, 8u64)
+    wait_line_init(line_a)
+    let a1: u64 = wait_round_arm_at(r1, 0u32)
+    let a2: u64 = wait_round_arm_at(r2, 0u32)
+    wait_arm_init(a1, r1, 1u64, 0u32, WAIT_ARM_CANCEL)
+    wait_arm_init(a2, r2, 1u64, 0u32, WAIT_ARM_CANCEL)
+    wait_line_push_back(line_a, a1)
+    wait_line_push_back(line_a, a2)
+    assert wait_round_begin_park_coop(r2)
+    assert wait_round_commit_park_coop(r2)
+
+    assert wait_arm_pin_cancel_locked(a1)
+    assert wait_arm_pin_cancel_locked(a2)
+    let head: u64 = wait_line_take_all(line_a)
+    assert wait_ctl_refs(wait_round_ctl(r1)) == 1u64
+    assert wait_ctl_refs(wait_round_ctl(r2)) == 1u64
+    assert wait_arm_fire_detached_cancel_chain(head) == 2u64
+    assert wait_ctl_refs(wait_round_ctl(r1)) == 0u64
+    assert wait_ctl_refs(wait_round_ctl(r2)) == 0u64
+    assert wait_round_is_cancelled(r1) && wait_round_is_cancelled(r2)
+    assert wait_ctl_state(wait_round_ctl(r2)) == WAIT_STATE_READY
+    assert wait_round_park_native(r1) == WaitParkStatus.Cancelled
+    wait_round_retire(r1)
+    wait_round_retire(r2)
+    wait_round_free(r1)
+    wait_round_free(r2)
+}
