@@ -36,6 +36,32 @@ if [ "$tool" = "bloodc" ]; then
         *) fail "--version printed '$ver', not 'blood 0.0.19'" ;;
     esac
     printf 'ok    %s --version: %s\n' "$tool" "$ver"
+    # Bootstrap stage: this B0 cross-emitted compiler builds the optimized B1 blood.exe
+    # from this checkout on the Windows runner. The B1 exe is staged beside the tool zip
+    # inside RUNNER_TEMP/tool-win-dist so the workflow's artifact upload carries it out.
+    [ -n "${RUNNER_TEMP:-}" ] || fail "RUNNER_TEMP is unset"
+    temp_u=$(cygpath -u "$RUNNER_TEMP") || fail "cannot convert RUNNER_TEMP"
+    dist_u="$temp_u/tool-win-dist"
+    b1_dir="$temp_u/b1-build"
+    mkdir -p "$dist_u" "$b1_dir" || fail "cannot create staging directories"
+    # The bootstrap apps/bloodc manifest shares the compiler's package name; drop it so
+    # the full workspace resolves cleanly (it is not part of the B1 compiler closure).
+    rm -rf -- apps/bloodc .blood || fail "cannot clear bootstrap manifest/store"
+    export BLOOD_WIN_DIRECT_LLD=1
+    printf 'bloodc bootstrap: building B1 blood.exe with %s\n' "$ver"
+    t0=$(date +%s)
+    "$exe" build blood.drive.main -o "$(cygpath -m "$b1_dir/blood.exe")" \
+        || fail "B0 build blood.drive.main failed"
+    t1=$(date +%s)
+    b1="$b1_dir/blood.exe"
+    [ -f "$b1" ] || fail "B0 build produced no blood.exe"
+    b1ver=$("$b1" --version 2>&1) || fail "B1 --version exited $? ($b1ver)"
+    case $b1ver in
+        "blood 0.0.19 "*|"blood 0.0.19") ;;
+        *) fail "B1 --version printed '$b1ver'" ;;
+    esac
+    cp -- "$b1" "$dist_u/b1-blood.exe.bin" || fail "cannot stage B1 exfil"
+    printf 'ok    bloodc B1 built in %ss: %s\n' "$((t1 - t0))" "$b1ver"
     exit 0
 fi
 case $ver in
