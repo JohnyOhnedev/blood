@@ -152,8 +152,9 @@ pub fn std.f64.exp2(x: f64) -> f64 {
 /// `e^r - 1 - r` on `|r| < 0.347`: `r^2 / 2` and a polynomial through `r^12` fitted at Chebyshev
 /// nodes (truncation under `1e-18`, better than the Taylor series through `r^13`). Estrin's scheme
 /// evaluates the pairs in parallel and trees their powers of `z` into two levels, so the chain is
-/// about a third of Horner's (the whole `f64` `exp2` path). `r` and `1.0` stay out, so `expm1` has no
-/// cancellation near zero and [[exp_kernel64]] can put back what rounding `1.0 + w` drops.
+/// about a third of Horner's (the whole `f64` `exp2` path). `r` and `1.0` stay out, so
+/// [[expm1_kernel64]] has no cancellation near zero and [[exp_kernel64]] can put back what rounding
+/// `1.0 + w` drops.
 @inline(always)
 priv fn exp_series64(r: f64) -> f64 {
     let z: f64 = r * r
